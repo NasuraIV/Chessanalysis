@@ -24,7 +24,9 @@ const famOf = name => !name ? null : /London System/.test(name) ? 'London System
 const colorFr = c => c === 'w' ? 'Blancs' : 'Noirs';
 const clsOf = loss => loss <= 0.0001 ? 'best' : loss <= T.excellent ? 'excellent' : loss <= T.good ? 'good' : loss <= T.inaccuracy ? 'inaccuracy' : loss <= T.mistake ? 'mistake' : 'blunder';
 
-export const BLOCKED = "La connexion au site a été refusée. Dans l'aperçu Claude, les pages n'ont pas le droit de contacter d'autres sites : utilise l'onglet « Fichier PGN » (sur Chess.com : Parties → Archive → coche tes parties → Télécharger), ou ouvre la version autonome de l'appli.";
+export const BLOCKED = (() => { let framed = true; try { framed = window.top !== window; } catch {} return framed; })()
+  ? "La connexion au site a été refusée. Dans l'aperçu Claude, les pages n'ont pas le droit de contacter d'autres sites : ouvre la version en ligne de l'appli (https://nasuraiv.github.io/Chessanalysis/) ou utilise l'onglet « Fichier PGN »."
+  : "Impossible de joindre le site pour récupérer tes parties (connexion coupée ou refusée). Vérifie ta connexion et réessaie dans un instant. Sinon, utilise l'onglet « Fichier PGN » (sur Chess.com : Parties → Archive → coche tes parties → Télécharger).";
 
 export function initCoach(ctx) {
   const openings = () => ctx.openings();
