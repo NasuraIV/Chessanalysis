@@ -6,6 +6,7 @@ import { kv } from './db.js';
 import { parseGame, reviewGame, winPct, kForElo, pvToSan, scoreText, toFr, CLASSES, LABEL, pvGain, terminalScore, T } from './review.js';
 import { famFr, POPULAR } from './openings-fr.js';
 import { sfx } from './prefs.js';
+import { analyseGameFast, enginePool } from './pool.js';
 
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
@@ -31,7 +32,12 @@ export const BLOCKED = (() => { let framed = true; try { framed = window.top !==
 export function initCoach(ctx) {
   const openings = () => ctx.openings();
   const bookSet = () => { const o = openings(); return o.bookSet ||= new Set([...o.book, ...Object.keys(o.names)]); };
-  let bEngine = null, oEngine = null;
+  let oEngine = null;
+  // Une revue de partie est en cours : l'analyse du profil s'efface pour lui laisser tout le processeur
+  window.addEventListener('cdo:busy', e => {
+    if (e.detail) { if (P.running) { P.hold = true; if (P.job) P.job.cancelled = true; } }
+    else if (P.hold) { P.hold = false; setTimeout(() => runQueue(), 300); }
+  });
   const iEngine = () => oEngine ||= new Engine(ctx.ENGINE_URL);
 
   // =====================================================================
@@ -226,27 +232,29 @@ export function initCoach(ctx) {
     P.running = true;
     const job = P.job = { cancelled: false };
     try {
-      bEngine ||= new Engine(ctx.ENGINE_URL);
-      await bEngine.start();
-      while (!job.cancelled && !P.paused) {
+      await enginePool(ctx.ENGINE_URL)[0].start();
+      while (!job.cancelled && !P.paused && !P.hold) {
         const g = P.prof.games.find(x => !x.an && !x.bad);
         if (!g) break;
         let game; try { game = parseGame(g.pgn); } catch { g.bad = true; continue; }
         if (game.moves.length < 2) { g.bad = true; continue; }
         P.current = { id: g.id, done: 0, n: game.fens.length };
-        const evals = [];
-        for (let k = 0; k < game.fens.length; k++) {
-          if (job.cancelled || P.paused) break;
-          const f = game.fens[k];
-          if (terminalScore(f)) { evals[k] = { depth: 0, lines: [] }; continue; }
-          const t0 = performance.now();
-          const r = await bEngine.analyse(f, { depth: P.prof.depth, multipv: 2, job });
-          if (!r) break;
-          evals[k] = { depth: r.depth, lines: r.lines.map(l => ({ score: l.score, pv: l.pv.slice(0, 10) })) };
-          const dt = performance.now() - t0; P.perPos = P.perPos == null ? dt : P.perPos * 0.9 + dt * 0.1;
-          P.current.done = k + 1;
-          throttleRender();
-        }
+        const evals = [], todo = [];
+        game.fens.forEach((f, k) => { if (terminalScore(f)) evals[k] = { depth: 0, lines: [] }; else todo.push(k); });
+        const t0 = performance.now();
+        const elos = [g.wElo, g.bElo].filter(x => x > 0);
+        await analyseGameFast(ctx.ENGINE_URL, game.fens, todo, {
+          depth: P.prof.depth, job, evals,
+          // 2e ligne : coups « ! » possibles, et mes erreurs (pour ne garder que les exercices à solution nette)
+          secondFor: ev => reviewGame(game, ev, openings(), { elo: elos.length ? mean(elos) : null }).moves
+            .map((r, i) => (r.isBest && !r.inBook && r.legal > 1) || (r.color === g.me && ['mistake', 'blunder', 'miss'].includes(r.cls)) ? i : -1).filter(i => i >= 0),
+          onPhase: (p, n) => { P.current.n += n; },
+          onResult: () => {
+            P.current.done++;
+            const dt = (performance.now() - t0) / P.current.done; P.perPos = P.perPos == null ? dt : P.perPos * 0.8 + dt * 0.2;
+            throttleRender();
+          },
+        });
         if (job.cancelled || P.paused || evals.length < game.fens.length || evals.some(x => !x)) break;
         g.an = summarize(g, game, evals);
         await kv.set('ev:' + g.id, evals);

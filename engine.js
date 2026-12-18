@@ -2,7 +2,7 @@
 const INFO = /^info .*?\bdepth (\d+)\b.*?\bmultipv (\d+)\b.*?\bscore (cp|mate) (-?\d+)( lowerbound| upperbound)?.*?\bpv (.+)$/;
 
 export class Engine {
-  constructor(url) { this.url = url; this.subs = new Set(); this.q = Promise.resolve(); this.name = 'Stockfish'; }
+  constructor(url, { hash = 32 } = {}) { this.url = url; this.hash = hash; this.subs = new Set(); this.q = Promise.resolve(); this.name = 'Stockfish'; }
 
   start() {
     if (this.ready) return this.ready;
@@ -15,7 +15,7 @@ export class Engine {
         if (l.startsWith('id name')) this.name = l.slice(8).trim();
         if (l === 'uciok') {
           this.subs.delete(h);
-          this.send('setoption name Hash value 32');
+          this.send('setoption name Hash value ' + this.hash);
           this.sync().then(() => { clearTimeout(timer); res(this); });
         }
       };
@@ -35,7 +35,7 @@ export class Engine {
   }
 
   // Analyse une position. job.cancelled = true l'arrête au plus tôt.
-  analyse(fen, { depth = 16, multipv = 2, onInfo, job = {} } = {}) {
+  analyse(fen, { depth = 16, multipv = 2, searchmoves = null, onInfo, job = {} } = {}) {
     const run = () => new Promise(resolve => {
       if (job.cancelled) { resolve(null); return; }
       const lines = []; let maxDepth = 0;
@@ -56,7 +56,7 @@ export class Engine {
       this.subs.add(h);
       this.send('setoption name MultiPV value ' + multipv);
       this.send('position fen ' + fen);
-      this.send(depth ? 'go depth ' + depth : 'go infinite');
+      this.send((depth ? 'go depth ' + depth : 'go infinite') + (searchmoves?.length ? ' searchmoves ' + searchmoves.join(' ') : ''));
       const watch = setInterval(() => { if (job.cancelled) { clearInterval(watch); this.send('stop'); } }, 60);
     });
     const p = this.q.then(() => this.start()).then(run);

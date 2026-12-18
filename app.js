@@ -2,6 +2,7 @@ import { Chess } from './vendor/chess.js';
 import { PIECES } from './pieces.js';
 import { apply as applyPrefs, onPrefs, sfx, animOn, prefs, setPref, settingsHtml, BOARDS } from './prefs.js';
 import { Engine } from './engine.js';
+import { analyseGameFast, enginePool, WORKERS } from './pool.js';
 import { initCoach } from './coach.js';
 import { initArena } from './arena.js';
 import { initHome } from './home.js';
@@ -28,7 +29,7 @@ const store = {
   set(k, v) { try { localStorage.setItem('cdo.' + k, JSON.stringify(v)); } catch {} },
 };
 
-const S = {
+const S = window.__S = {
   game: null, meta: {}, evals: [], review: null, ply: 0, flipped: false,
   depth: store.get('depth', 18), job: null, done: false,
   vari: null, live: null, liveJob: null, sel: null, anim: null, tab: 'sum', src: store.get('src', 'chesscom'),
@@ -36,7 +37,6 @@ const S = {
 let openings = { names: {}, book: [] };
 applyPrefs();
 onPrefs(k => { if (k === 'pieces') { $('logo').src = PIECES.wN; if (S.game) renderBoard(); } });
-const engine = new Engine(ENGINE_URL);
 const liveEngine = new Engine(ENGINE_URL);
 $('logo').src = PIECES.wN;
 
@@ -489,7 +489,8 @@ function refresh() {
 
 // ---------- Analyse de la partie ----------
 function setProgress() {
-  const n = S.game.fens.length, d = S.evals.filter(Boolean).length;
+  let n = S.game.fens.length, d = S.evals.filter(Boolean).length;
+  if (S.prog && !S.done) ({ d, n } = S.prog);
   $('prog').classList.toggle('on', !S.done);
   $('progB').style.width = (100 * d / n) + '%';
   $('progN').textContent = `${d}/${n}`;
@@ -505,27 +506,48 @@ function recompute(force) {
 }
 async function analyseGame() {
   const job = S.job = { cancelled: false };
+  S.prog = null;
   S.done = false; setProgress();
   $('progT').textContent = `Analyse en cours · profondeur ${S.depth}`;
-  try { await engine.start(); $('engName').textContent = engine.name; }
+  const engines = enginePool(ENGINE_URL);
+  try { await engines[0].start(); $('engName').textContent = engines[0].name; }
   catch (e) { $('progT').innerHTML = `<span class="err">Le moteur n'a pas pu démarrer dans ce navigateur (${esc(e.message)}).</span>`; return; }
   const fens = S.game.fens;
-  const t0 = performance.now(); let did = 0;
+  const todo = [];
   for (let k = 0; k < fens.length; k++) {
-    if (job.cancelled) return;
     if (S.evals[k]) continue;
     if (terminalScore(fens[k])) { S.evals[k] = { depth: 0, lines: [] }; continue; }
-    const r = await engine.analyse(fens[k], { depth: S.depth, multipv: 2, job });
-    if (job.cancelled || !r) return;
-    S.evals[k] = { depth: r.depth, lines: r.lines.map(l => ({ score: l.score, pv: l.pv.slice(0, 12) })) };
-    did++;
-    const left = fens.length - k - 1, per = (performance.now() - t0) / did;
-    $('progT').textContent = `Analyse · profondeur ${S.depth} · ${left > 0 ? 'encore ~' + Math.max(1, Math.round(left * per / 1000)) + ' s' : 'presque fini'}`;
+    todo.push(k);
+  }
+  // Pendant la revue, l'analyse du profil en arrière-plan se met en pause pour laisser tous les cœurs à la partie
+  window.dispatchEvent(new CustomEvent('cdo:busy', { detail: true }));
+  const t0 = performance.now(); let did = 0, lastUi = 0, total = todo.length, phase2 = 0;
+  const ui = force => {
+    const now = performance.now(); if (!force && now - lastUi < 150) return; lastUi = now;
+    const left = total - did, per = (now - t0) / Math.max(1, did);
+    S.prog = { d: did + (fens.length - todo.length), n: total + (fens.length - todo.length) };
+    $('progT').textContent = `Analyse · profondeur ${S.depth} · ${left > 0 && did > WORKERS ? 'encore ~' + Math.max(1, Math.round(left * per / 1000)) + ' s' : left > 0 ? 'démarrage…' : 'presque fini'}`;
     setProgress(); recompute(false);
     drawGraph(); renderEvalBar(); renderSummary();
     if (S.tab === 'mov') renderList();
-    if (k === S.ply || k === S.ply + 1 || k === S.ply - 1) { renderCur(); renderBoard(); }
+    renderCur(); renderBoard();
+  };
+  const elo = () => { const e = [+S.meta.wElo, +S.meta.bElo].filter(x => x > 0); return e.length ? e.reduce((a, b) => a + b) / e.length : null; };
+  try {
+    await analyseGameFast(ENGINE_URL, fens, todo, {
+      depth: S.depth, job, evals: S.evals,
+      // 2e ligne seulement là où elle sert : le joueur a trouvé le meilleur coup (est-ce un coup « ! » ?)
+      secondFor: ev => reviewGame(S.game, ev, openings, { elo: elo() }).moves.map((r, i) => r.isBest && !r.inBook && r.legal > 1 ? i : -1).filter(i => i >= 0),
+      onPhase: (p, n) => { phase2 = n; total += n; },
+      onResult: () => { if (job.cancelled || S.job !== job) return; did++; ui(false); },
+    });
+  } catch (e) {
+    if (!job.cancelled) $('progT').innerHTML = `<span class="err">Analyse interrompue (${esc(e.message)}).</span>`;
   }
+  if (S.job === job) window.dispatchEvent(new CustomEvent('cdo:busy', { detail: false }));
+  if (job.cancelled || S.job !== job) return;
+  window.__lastAnalysis = { n: todo.length, phase2, ms: performance.now() - t0 };
+  console.info(`Analyse : ${todo.length} positions (+${phase2} 2e ligne) en ${((performance.now() - t0) / 1000).toFixed(1)} s`);
   S.done = true; recompute(true); setProgress();
   saveRecent();
   renderSummary(); refresh();

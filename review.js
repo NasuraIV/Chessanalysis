@@ -85,7 +85,9 @@ export function terminalScore(fen) {
 const ORDER = p => (p === 'k' ? 100 : VAL[p]);
 function see(c, sq, depth = 0) {
   if (depth > 8) return 0;
-  const caps = c.moves({ verbose: true }).filter(m => m.to === sq && m.captured);
+  // Seules les pièces qui attaquent la case sont examinées (beaucoup plus rapide que tous les coups légaux)
+  const caps = [];
+  for (const from of c.attackers(sq, c.turn())) for (const m of c.moves({ square: from, verbose: true })) if (m.to === sq && m.captured) caps.push(m);
   if (!caps.length) return 0;
   caps.sort((a, b) => ORDER(a.piece) - ORDER(b.piece));
   const m = caps[0];
@@ -96,7 +98,21 @@ function see(c, sq, depth = 0) {
 }
 
 // Pièces de `color` (cavalier ou plus) que l'adversaire gagne en les prenant
+const HANG = new Map(), LEGAL = new Map();
+function legalCount(fen) {
+  let n = LEGAL.get(fen);
+  if (n == null) { n = new Chess(fen).moves().length; if (LEGAL.size > 20000) LEGAL.clear(); LEGAL.set(fen, n); }
+  return n;
+}
 function hanging(fen, color) {
+  const key = fen + '|' + color;
+  if (HANG.has(key)) return HANG.get(key).map(x => ({ ...x }));
+  const out = hanging0(fen, color);
+  if (HANG.size > 20000) HANG.clear();
+  HANG.set(key, out);
+  return out.map(x => ({ ...x }));
+}
+function hanging0(fen, color) {
   const c = new Chess(fen);
   if (c.turn() === color) {
     if (c.inCheck()) return [];
@@ -206,7 +222,7 @@ export function reviewGame(game, evals, openings, opts = {}) {
     const loss = Math.max(0, wpBest - wpPlayed) / 100;
     const KA = opts.kAcc || k;
     const acc = KA === k ? moveAccuracy(wpBest, wpPlayed) : moveAccuracy(winPct(best(i), KA), isBest ? winPct(best(i), KA) : Math.min(100 - winPct(best(i + 1), KA), alt && alt !== bestLine ? winPct(alt.score, KA) : 100));
-    const legal = new Chess(m.before).moves().length;
+    const legal = legalCount(m.before);
     const second = lines[1];
     const wpSecond = second ? W(second.score) : null;
 
